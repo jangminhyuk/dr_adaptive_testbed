@@ -5,8 +5,13 @@ Loss (per sequence, over post-warmup steps), mirroring the production trainer:
     pos_loss = mean ||est_pos - gt_pos||^2          # tracks ground truth
     cal_loss = (mean(NIS) - 1)^2                     # calibrates R_hat (NIS->1)
     reg      = lam_mu_v*mean(mu_v^2)                 # keep mu_v small unless useful
-             + lam_R*mean((log_R - log_R_default)^2) # keep R near nominal "
+             + lam_R*mean((log_R - log_R_default)^2) # keep R near nominal
+             + lam_mu_w*mean(||mu_w||^2)             # keep process bias small "
+             + lam_Q*mean(||Q_acc - Q_nominal||_F^2) # keep Q near nominal "
     loss     = pos_loss + lam_cal*cal_loss + reg
+
+All four heads sit behind small regularizers anchored at the defaults, so the
+adapter only moves a head off-default when it earns its keep on pos/cal loss.
 
 DR is never used here -- it is test-time only.
 """
@@ -24,6 +29,8 @@ class TrainConfig:
     lam_cal: float = 0.1
     lam_mu_v: float = 1e-3
     lam_R: float = 1e-4
+    lam_mu_w: float = 1e-2
+    lam_Q: float = 1e-1
     grad_clip: float = 1.0
     warmup: int = 20
     device: str = "cpu"
@@ -43,8 +50,12 @@ def _seq_loss(adapter, seq, cfg: TrainConfig):
     cal_loss = (nis_mean - 1.0) ** 2
 
     log_R_default = adapter.cfg.log_R_default
+    mu_w_sq = (out["mu_w"] ** 2).sum(dim=1)                          # (N,)
+    Q_dev = ((out["Q_acc"] - out["Q_acc_nom"]) ** 2).sum(dim=(1, 2))  # (N,)
     reg = (cfg.lam_mu_v * ((out["mu_v"] ** 2) * m).sum() / msum
-           + cfg.lam_R * (((out["log_R"] - log_R_default) ** 2) * m).sum() / msum)
+           + cfg.lam_R * (((out["log_R"] - log_R_default) ** 2) * m).sum() / msum
+           + cfg.lam_mu_w * (mu_w_sq * m).sum() / msum
+           + cfg.lam_Q * (Q_dev * m).sum() / msum)
 
     loss = pos_loss + cfg.lam_cal * cal_loss + reg
     return loss, {"pos": float(pos_loss.detach()),

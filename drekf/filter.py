@@ -3,15 +3,22 @@
 State x = [px, py, vx, vy].  Constant-velocity process driven by a commanded
 acceleration u_cmd; scalar range measurements to one anchor per step.
 
-The same per-step filter serves three modes:
+The adapter supplies four noise corrections (see drekf.adapter):
+  * measurement side, used in the UPDATE step:  mu_v (mean), R (variance)
+  * process side, used in the PREDICT step:      mu_w (accel bias), Q_acc (2x2 cov)
 
-  * baseline  : mu_v=0, R=nominal, standard Kalman update         (eval / train)
-  * adaptive  : mu_v, R from the adapter (online GRU)             (eval / train)
-  * DR        : worst-case prior/innovation from the C++ DR-MMSE  (eval only)
-                TAC solver over Bures-Wasserstein balls (theta_w, theta_v).
+Process-side corrections are applied with a one-step lag (the adapter sees a
+measurement, then its mu_w / Q_acc drive the *next* predict) -- this mirrors the
+rolling online deployment and keeps the loop causal.
 
-Training uses autograd through the torch path (DR is never in the training loop,
-matching the production design: DR wraps inference only).
+Modes:
+  * baseline  : all defaults, standard Kalman update         (eval / train)
+  * adaptive  : mu_v, R, mu_w, Q_acc from the adapter         (eval / train)
+  * DR        : worst-case prior/innovation from the C++ DR-MMSE-TAC *factored*
+                solver over Bures-Wasserstein balls (theta_w on Q_acc,
+                theta_v on R)                                 (eval only)
+
+DR is never in the training loop (test-time only), matching production.
 """
 
 import math
@@ -53,12 +60,13 @@ def get_solver():
 # Process matrices
 # -----------------------------------------------------------------------------
 def process_matrices(dt, sigma_a, device, dtype=torch.float32):
+    """Return F (4x4), B (4x2 accel->state), Q_acc_nominal (2x2)."""
     F = torch.tensor([[1, 0, dt, 0], [0, 1, 0, dt],
                       [0, 0, 1, 0], [0, 0, 0, 1]], device=device, dtype=dtype)
     B = torch.tensor([[0.5 * dt ** 2, 0], [0, 0.5 * dt ** 2],
                       [dt, 0], [0, dt]], device=device, dtype=dtype)
-    Q = B @ (sigma_a ** 2 * torch.eye(2, device=device, dtype=dtype)) @ B.T
-    return F, B, Q
+    Q_acc_nom = sigma_a ** 2 * torch.eye(2, device=device, dtype=dtype)
+    return F, B, Q_acc_nom
 
 
 def make_features(pre_innov, S_nom, R_nom, h, dt, anchor_idx, n_anchors, device):
@@ -90,8 +98,8 @@ def run_filter(seq, adapter=None, dr=None, device="cpu", warmup=20):
     dr       : None or (theta_w, theta_v) -> use the C++ DR-MMSE solver (eval only)
     warmup   : steps excluded from the position loss / RMSE (filter settling)
 
-    Returns a dict of torch tensors (est_pos, gt_pos, nis, mu_v, log_R, mask).
-    DR mode is run detached (no autograd through the C++ solver).
+    Returns a dict of torch tensors. DR mode is run detached (no autograd
+    through the C++ solver).
     """
     dtype = torch.float32
     dt = float(seq["dt"])
@@ -100,7 +108,7 @@ def run_filter(seq, adapter=None, dr=None, device="cpu", warmup=20):
     sigma_a = float(seq["sigma_a"])
     R_nom = float(seq["sigma_r_nom"]) ** 2
 
-    F, B, Q = process_matrices(dt, sigma_a, device, dtype)
+    F, B, Q_acc_nom = process_matrices(dt, sigma_a, device, dtype)
     u_cmd = torch.as_tensor(seq["u_cmd"], device=device, dtype=dtype)
     z = torch.as_tensor(seq["z"], device=device, dtype=dtype)
     anchors = torch.as_tensor(seq["anchors"], device=device, dtype=dtype)
@@ -113,18 +121,24 @@ def run_filter(seq, adapter=None, dr=None, device="cpu", warmup=20):
     P = torch.eye(4, device=device, dtype=dtype) * 0.5
     I4 = torch.eye(4, device=device, dtype=dtype)
 
-    hidden = adapter.init_hidden(1, device, dtype) if adapter is not None else None
-    Q_np = Q.detach().cpu().numpy().astype(np.float64) if dr is not None else None
-    solver = get_solver() if dr is not None else None
+    # Process-side params, applied (one-step lagged) in the predict step.
+    mu_w = torch.zeros(2, device=device, dtype=dtype)
+    Q_acc = Q_acc_nom.clone()
 
-    est_pos, nis_list, mu_v_list, logR_list = [], [], [], []
+    hidden = adapter.init_hidden(1, device, dtype) if adapter is not None else None
+    if dr is not None:
+        solver = get_solver()
+        B_np = B.detach().cpu().numpy().astype(np.float64)
+
+    est_pos, nis_l, mu_v_l, logR_l, mu_w_l, Q_l = [], [], [], [], [], []
 
     for k in range(N):
-        # --- predict ---
-        x_pred = F @ x + B @ u_cmd[k]
+        # --- predict (uses current, possibly lagged, mu_w and Q_acc) ---
+        x_pred = F @ x + B @ (u_cmd[k] + mu_w)
         APA = F @ P @ F.T
         APA = 0.5 * (APA + APA.T)
-        P_prior = APA + Q
+        Q_state = B @ Q_acc @ B.T
+        P_prior = APA + Q_state
 
         # --- measurement geometry (linearise range about x_pred) ---
         a = anchors[aidx[k]]
@@ -137,17 +151,19 @@ def run_filter(seq, adapter=None, dr=None, device="cpu", warmup=20):
         S_nom = H @ P_prior @ H + R_nom
         pre_innov = z[k] - h
 
-        # --- noise parameters: baseline or adapter ---
+        # --- adapter: mu_v/R for THIS update; mu_w/Q_acc for the NEXT predict ---
         if adapter is not None:
             feat = make_features(pre_innov, S_nom, R_nom, h, dt,
                                  int(aidx[k]), n_anchors, device)
-            mu_v, log_R, hidden = adapter(feat, hidden)
+            mu_v, log_R, mu_w_next, Q_acc_next, hidden = adapter(feat, hidden)
             mu_v, log_R = mu_v.squeeze(0), log_R.squeeze(0)
+            mu_w_next, Q_acc_next = mu_w_next.squeeze(0), Q_acc_next.squeeze(0)
             R = torch.exp(log_R)
         else:
             mu_v = torch.zeros((), device=device)
             log_R = torch.tensor(math.log(R_nom), device=device)
             R = torch.tensor(R_nom, device=device)
+            mu_w_next, Q_acc_next = mu_w, Q_acc
 
         innov = z[k] - h - mu_v
 
@@ -160,10 +176,11 @@ def run_filter(seq, adapter=None, dr=None, device="cpu", warmup=20):
             P = IKH @ P_prior @ IKH.T + R * torch.outer(K, K)
         else:
             theta_w, theta_v = dr
-            res = solver.solve_dr_mmse_tac(
+            res = solver.solve_dr_mmse_tac_factored(
                 APA.detach().cpu().numpy().astype(np.float64),
                 H.detach().cpu().numpy().astype(np.float64).reshape(1, 4),
-                Q_np,
+                [B_np],
+                Q_acc.detach().cpu().numpy().astype(np.float64),
                 np.array([[float(R.detach())]], dtype=np.float64),
                 float(theta_w), float(theta_v))
             wcXprior = torch.tensor(np.array(res.wc_Xprior), device=device,
@@ -175,18 +192,26 @@ def run_filter(seq, adapter=None, dr=None, device="cpu", warmup=20):
             P = torch.tensor(np.array(res.wc_Xpost), device=device, dtype=dtype)
 
         est_pos.append(x[:2])
-        nis_list.append((innov ** 2) / (S + 1e-9))
-        mu_v_list.append(mu_v)
-        logR_list.append(log_R)
+        nis_l.append((innov ** 2) / (S + 1e-9))
+        mu_v_l.append(mu_v)
+        logR_l.append(log_R)
+        mu_w_l.append(mu_w_next)        # the adapter's process-mean prediction
+        Q_l.append(Q_acc_next)          # the adapter's process-cov prediction
+
+        # advance process-side params for the next predict
+        mu_w, Q_acc = mu_w_next, Q_acc_next
 
     mask = torch.zeros(N, device=device, dtype=dtype)
     mask[warmup:] = 1.0
     return {
         "est_pos": torch.stack(est_pos),       # (N, 2)
         "gt_pos": gt_pos,                       # (N, 2)
-        "nis": torch.stack(nis_list),          # (N,)
-        "mu_v": torch.stack(mu_v_list),        # (N,)
-        "log_R": torch.stack(logR_list),       # (N,)
+        "nis": torch.stack(nis_l),             # (N,)
+        "mu_v": torch.stack(mu_v_l),           # (N,)
+        "log_R": torch.stack(logR_l),          # (N,)
+        "mu_w": torch.stack(mu_w_l),           # (N, 2)
+        "Q_acc": torch.stack(Q_l),             # (N, 2, 2)
+        "Q_acc_nom": Q_acc_nom,                # (2, 2)
         "mask": mask,                          # (N,) 1 after warmup
     }
 

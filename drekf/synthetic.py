@@ -4,17 +4,26 @@ A 2-D planar navigation system observed by *range* measurements to a small set
 of fixed anchors (a minimal, self-contained analogue of the UWB TDoA setup).
 
 The point of this generator is to inject *controllable* mismatch between what
-the filter assumes about the measurement noise and what the data actually has:
+the filter assumes and what the data actually has, on BOTH the measurement and
+the process side (one knob per adapter head):
 
-  - mean mismatch       : measurements carry a systematic bias the filter does
-                          not know about            (-> the mu_v head should fix)
-  - covariance mismatch : measurement noise is heavier/lighter than the filter's
-                          nominal R                  (-> the R_hat head should fix,
-                                                         DR theta_v should hedge)
-  - both                : bias *and* inflated variance.
+  measurement side (act in the UPDATE step):
+  - meas_bias       : systematic range bias the filter doesn't know
+                                                    (-> the mu_v head should fix)
+  - meas_cov_scale  : range noise heavier/lighter than nominal R
+                                                    (-> the R_hat head should fix;
+                                                       DR theta_v should hedge)
 
-Everything is plain numpy and returns a dict; replace `make_dataset` with your
-own loader (returning the same keys) to run the study on real data.
+  process side (act in the PREDICT step):
+  - proc_bias       : constant accel bias on the true dynamics
+                                                    (-> the mu_w head should fix)
+  - proc_cov_scale  : true accel-noise std heavier/lighter than nominal Q
+                                                    (-> the Q_hat head should fix;
+                                                       DR theta_w should hedge)
+
+Each knob defaults to "no mismatch", so a config with everything default is the
+matched case. Everything is plain numpy and returns a dict; replace
+`make_dataset` with your own loader (returning the same keys) to use real data.
 """
 
 from dataclasses import dataclass, field
@@ -40,17 +49,28 @@ class SystemConfig:
 
 @dataclass
 class MismatchConfig:
-    """How the TRUE measurement noise departs from the filter's nominal."""
-    meas_bias: float = 0.0                # additive range bias b (m)   -> mean
-    meas_cov_scale: float = 1.0           # true_std = scale * sigma_r_nom -> cov
+    """How the TRUE system departs from the filter's nominal assumptions."""
+    # measurement side -> mu_v, R_hat
+    meas_bias: float = 0.0                # additive range bias b (m)
+    meas_cov_scale: float = 1.0           # true_std = scale * sigma_r_nom
+    # process side -> mu_w, Q_hat
+    proc_bias: float = 0.0                # constant accel bias on x-axis (m/s^2)
+    proc_cov_scale: float = 1.0           # true accel std = scale * sigma_a
 
 
 # Canonical regimes used by the decision-grid experiment.
 REGIMES = {
-    "matched": MismatchConfig(meas_bias=0.0, meas_cov_scale=1.0),
-    "mean":    MismatchConfig(meas_bias=0.5, meas_cov_scale=1.0),
-    "cov":     MismatchConfig(meas_bias=0.0, meas_cov_scale=3.0),
-    "both":    MismatchConfig(meas_bias=0.5, meas_cov_scale=3.0),
+    "matched":   MismatchConfig(),
+    # measurement-side mismatch
+    "meas_mean": MismatchConfig(meas_bias=0.5),
+    "meas_cov":  MismatchConfig(meas_cov_scale=3.0),
+    "meas_both": MismatchConfig(meas_bias=0.5, meas_cov_scale=3.0),
+    # process-side mismatch
+    "proc_mean": MismatchConfig(proc_bias=0.3),
+    "proc_cov":  MismatchConfig(proc_cov_scale=3.0),
+    # everything at once
+    "all":       MismatchConfig(meas_bias=0.5, meas_cov_scale=3.0,
+                                proc_bias=0.3, proc_cov_scale=3.0),
 }
 
 
@@ -81,14 +101,18 @@ def generate_sequence(seed, system: SystemConfig, mismatch: MismatchConfig):
     B = np.array([[0.5 * dt ** 2, 0], [0, 0.5 * dt ** 2],
                   [dt, 0], [0, dt]], dtype=float)
 
-    # Roll out the TRUE trajectory: x_{k+1} = F x_k + B (u_cmd + w_k).
+    # Roll out the TRUE trajectory with process-side mismatch:
+    #   x_{k+1} = F x_k + B (u_cmd + proc_bias + w_k),  w_k ~ N(0, true_proc_std^2)
+    # The filter still assumes zero bias and nominal sigma_a -> mismatch.
+    true_proc_std = mismatch.proc_cov_scale * system.sigma_a
+    proc_bias_vec = np.array([mismatch.proc_bias, 0.0])
     x = np.array([system.radius, 0.0,
                   0.0, system.radius * w])            # start on the circle
     gt = np.zeros((N, 4))
     for k in range(N):
         gt[k] = x
-        w_acc = rng.normal(0.0, system.sigma_a, size=2)
-        x = F @ x + B @ (u_cmd[k] + w_acc)
+        w_acc = rng.normal(0.0, true_proc_std, size=2)
+        x = F @ x + B @ (u_cmd[k] + proc_bias_vec + w_acc)
 
     gt_pos, gt_vel = gt[:, :2], gt[:, 2:]
 
@@ -116,6 +140,8 @@ def generate_sequence(seed, system: SystemConfig, mismatch: MismatchConfig):
         # Ground-truth mismatch (for analysis / oracles only -- not given to filter):
         "meas_bias": mismatch.meas_bias,
         "meas_cov_scale": mismatch.meas_cov_scale,
+        "proc_bias": mismatch.proc_bias,
+        "proc_cov_scale": mismatch.proc_cov_scale,
     }
 
 

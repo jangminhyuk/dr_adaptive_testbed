@@ -1,7 +1,7 @@
 """Train one adapter on synthetic data from a chosen mismatch regime.
 
 Example:
-    python experiments/train.py --regime both --epochs 40 --out runs/adapter_both.pt
+    python experiments/train.py --regime all --epochs 40 --out runs/adapter_all.pt
 """
 
 import argparse
@@ -22,13 +22,14 @@ def build_adapter(system: SystemConfig, hidden=64):
         feat_dim=build_feature_dim(len(system.anchors)),
         hidden=hidden,
         log_R_default=default_log_R(system.sigma_r_nom),
+        sigma_a=system.sigma_a,
     )
     return GRUAdapter(cfg)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--regime", choices=list(REGIMES), default="both")
+    ap.add_argument("--regime", choices=list(REGIMES), default="all")
     ap.add_argument("--n_train", type=int, default=16)
     ap.add_argument("--n_val", type=int, default=4)
     ap.add_argument("--epochs", type=int, default=40)

@@ -1,11 +1,12 @@
 """Headline study: which lever helps under which mismatch?
 
-For each mismatch regime (matched / mean / cov / both) it compares four
-deployments on held-out synthetic data:
+For each mismatch regime (measurement and/or process; see drekf.synthetic.REGIMES)
+it compares four deployments on held-out synthetic data:
 
-    baseline      vanilla EKF (nominal mu_v=0, R=nominal)
-    adaptive      EKF + learned (mu_v, R_hat) from the adapter
-    DR            EKF + DR-MMSE worst-case prior (theta selected on a val set)
+    baseline      vanilla EKF (defaults everywhere)
+    adaptive      EKF + learned (mu_v, R_hat, mu_w, Q_hat) from the adapter
+    DR            EKF + DR-MMSE worst-case prior (theta_w on Q, theta_v on R;
+                  theta selected on a val set)
     adaptive+DR   adapter AND DR on top
 
 It also reports the baseline NIS per regime -- the practical signal for *when*
@@ -33,8 +34,8 @@ from drekf import (SystemConfig, REGIMES, make_dataset, GRUAdapter,
                    run_filter, rmse, mean_nis, TrainConfig, train_adapter)
 from train import build_adapter
 
-THETA_W = [0.0, 0.05]
-THETA_V = [0.0, 0.1, 0.2, 0.4, 0.8]
+THETA_W = [0.0, 0.1, 0.3]             # process DR radius (acts on Q_acc)
+THETA_V = [0.0, 0.1, 0.2, 0.4, 0.8]   # measurement DR radius (acts on R)
 
 
 @torch.no_grad()
@@ -85,7 +86,8 @@ def run(args):
     os.makedirs(args.out_dir, exist_ok=True)
     rows, curves = [], {}
 
-    for regime in REGIMES:
+    regimes = args.regimes.split(",") if args.regimes else list(REGIMES)
+    for regime in regimes:
         print(f"\n=== regime: {regime} ===")
         adapter = get_adapter(regime, system, args)
 
@@ -181,5 +183,7 @@ if __name__ == "__main__":
     ap.add_argument("--n_eval", type=int, default=6)
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--out_dir", default="runs/grid")
+    ap.add_argument("--regimes", default=None,
+                    help="comma-separated subset of REGIMES (default: all)")
     ap.add_argument("--verbose", action="store_true")
     run(ap.parse_args())
