@@ -1,0 +1,6 @@
+# Python deps for the testbed. The C++ solver additionally needs a C++17
+# compiler, CMake >= 3.15, and Eigen (auto-fetched by CMake if absent).
+numpy>=1.21
+torch>=1.12
+matplotlib>=3.4
+pybind11>=2.9      # build-time, for the C++ DR-MMSE solver
